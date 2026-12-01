@@ -18,6 +18,7 @@
     --blue-soft:rgba(45,111,163,0.10);
     --alert:#B8392C;
     --alert-soft:rgba(184,57,44,0.08);
+    --green:#2E7D32;
     --line:#E3E5E0;
   }
   *{box-sizing:border-box;}
@@ -59,6 +60,15 @@
     margin-top:6px;
     letter-spacing:0.02em;
   }
+  .sync{
+    margin-top:10px;
+    font-family:'IBM Plex Mono', monospace;
+    font-size:11px;
+    color:var(--muted);
+  }
+  .sync::before{content:"\25CF  ";color:#AEB2A9;}
+  .sync.ok::before{color:var(--green);}
+  .sync.bad::before{color:var(--alert);}
 
   .panel{
     background:var(--panel);
@@ -415,7 +425,8 @@
   }
   .toast.show{opacity:1; transform:translateX(-50%) translateY(-4px);}
 
-  .loading{text-align:center; padding:40px 0; color:var(--muted); font-size:14px;}
+  .loading{text-align:center; padding:40px 12px; color:var(--muted); font-size:14px; line-height:1.6;}
+  .loading.error{color:var(--alert);}
 
   .confirm-overlay{
     position:fixed; inset:0;
@@ -532,9 +543,8 @@
     letter-spacing:0.05em;
   }
   .pill-pending{background:var(--amber-soft);color:var(--amber);}
-  .pill-approved{background:rgba(46,125,50,0.10);color:#2E7D32;}
+  .pill-approved{background:rgba(46,125,50,0.10);color:var(--green);}
   .pill-rejected{background:var(--alert-soft);color:var(--alert);}
-  .thumb{width:44px;height:44px;object-fit:cover;border-radius:6px;border:1px solid var(--line);cursor:pointer;}
   #proof-img{max-width:100%;max-height:80vh;border-radius:8px;display:block;margin:0 auto;}
 </style>
 </head>
@@ -543,13 +553,14 @@
   <header>
     <h1>Matchday Set Draw</h1>
     <div class="sub" id="sub-line">Sunday &amp; Wednesday &middot; sets drawn at random, balanced by rating and role, once present</div>
+    <div class="sync" id="sync-status">Connecting…</div>
   </header>
 
   <div id="loading" class="loading">Loading matchday sheet…</div>
 
   <div id="app" style="display:none;">
 
-    <div class="panel">
+    <div class="panel admin-only" style="display:none;">
       <h2>Settings</h2>
       <div class="settings-row">
         <div class="field">
@@ -590,11 +601,6 @@
       </div>
       <div class="list-hint" id="list-hint">Ranked by total draws played (most first).</div>
       <div class="player-list" id="player-list"></div>
-      <div class="draw-controls">
-        <button class="btn-amber" id="save-btn">Save</button>
-        <button class="btn-ghost admin-only" id="export-btn" style="display:none;">Export code</button>
-        <button class="btn-ghost admin-only" id="import-btn" style="display:none;">Import code</button>
-      </div>
     </div>
 
     <div class="panel">
@@ -604,7 +610,7 @@
         <button class="btn-ghost" id="toggle-present-btn">Show names</button>
       </div>
       <div id="present-names-list" style="display:none;"></div>
-      <div class="draw-controls">
+      <div class="draw-controls admin-only" style="display:none;">
         <button class="btn-amber" id="draw-btn">Run the draw</button>
         <button class="btn-ghost" id="new-matchday-btn">Start new matchday</button>
       </div>
@@ -614,7 +620,7 @@
       <h2>Sets</h2>
       <div id="confirmed-banner"></div>
       <div class="sets-grid" id="sets-grid"></div>
-      <div class="draw-controls">
+      <div class="draw-controls admin-only" style="display:none;">
         <button class="btn-ghost" id="reset-draw-btn">Reset draw</button>
         <button class="btn-amber" id="confirm-draw-btn">Confirm draw</button>
       </div>
@@ -631,17 +637,6 @@
     <div class="confirm-actions">
       <button class="btn-ghost" id="confirm-cancel-btn">Cancel</button>
       <button class="btn-amber" id="confirm-ok-btn">Confirm</button>
-    </div>
-  </div>
-</div>
-
-<div class="confirm-overlay" id="data-overlay">
-  <div class="confirm-box" style="max-width:480px;">
-    <p id="data-modal-title"></p>
-    <textarea id="data-textarea" rows="6" style="width:100%;background:#FBFBFA;border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:10px;font-family:'IBM Plex Mono', monospace;font-size:12px;resize:vertical;"></textarea>
-    <div class="confirm-actions" style="margin-top:12px;">
-      <button class="btn-ghost" id="data-cancel-btn">Close</button>
-      <button class="btn-amber" id="data-action-btn">Copy</button>
     </div>
   </div>
 </div>
@@ -712,11 +707,25 @@
 </div>
 
 <script>
-const STORAGE_KEY = 'matchday-data-v1';
+// =====================================================================
+//  CONNECT TO SUPABASE: paste your two values here (both are safe to
+//  put in a public page). Never paste the "service_role" key.
+//    Supabase dashboard -> Project Settings -> API
+// =====================================================================
+const SUPABASE_URL_RAW = 'https://vubkqxfqriigozupqkgt.supabase.co';
+const SUPABASE_KEY     = 'sb_publishable_1CtriUTxGMSn0YyJsPJIsQ_ezyImRBv';
+const POLL_MS = 3000; // how often every browser checks for changes
+
+const SUPABASE_URL = SUPABASE_URL_RAW.replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
+const CONFIGURED = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_URL.indexOf('PASTE_') === -1 &&
+                   SUPABASE_KEY.length > 20 && SUPABASE_KEY.indexOf('PASTE_') === -1;
+
 const TICKET_PRICE = 100;
-const ADMIN_PASSWORD = 'aDmin123';
 const ROLE_WEIGHT = 0.25; // rating balance takes priority; role balance is the tie-breaker
+
 let isAdmin = false;
+let adminPw = null; // kept in memory only; the admin logs in again after a page reload
+let appShown = false;
 
 let state = {
   players: [],
@@ -726,17 +735,131 @@ let state = {
   purchases: []
 };
 
-function uid(){ return 'p' + Math.random().toString(36).slice(2,10); }
-
 function showToast(msg){
   const t = document.getElementById('toast');
   t.textContent = msg;
   t.classList.add('show');
   clearTimeout(showToast._timer);
-  showToast._timer = setTimeout(()=> t.classList.remove('show'), 2600);
+  showToast._timer = setTimeout(()=> t.classList.remove('show'), 2800);
 }
 
-// ---- Rating + WhatsApp helpers (admin-only data) ----
+function escapeHtml(str){
+  const d = document.createElement('div');
+  d.textContent = str == null ? '' : String(str);
+  return d.innerHTML;
+}
+
+// ---------------------------------------------------------------------
+//  Server calls (Supabase REST -> SQL functions)
+// ---------------------------------------------------------------------
+async function rpc(fn, args){
+  const headers = { 'Content-Type': 'application/json', 'apikey': SUPABASE_KEY };
+  if(SUPABASE_KEY.indexOf('eyJ') === 0){ headers['Authorization'] = 'Bearer ' + SUPABASE_KEY; }
+  const res = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + fn, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(args || {})
+  });
+  const text = await res.text();
+  let data = null;
+  try{ data = text ? JSON.parse(text) : null; }catch(e){ data = text; }
+  if(!res.ok){
+    const msg = (data && (data.message || data.error_description || data.hint)) || res.statusText || 'Request failed';
+    throw new Error(msg);
+  }
+  return data;
+}
+
+// Runs a server action, then re-syncs everything. Returns true / false.
+async function act(fn, args, okMsg){
+  try{
+    await rpc(fn, args);
+    await refresh(true);
+    if(okMsg) showToast(okMsg);
+    return true;
+  }catch(e){
+    showToast(e && e.message ? e.message : 'Something went wrong');
+    await refresh(true);
+    return false;
+  }
+}
+
+function setSync(ok, msg){
+  const el = document.getElementById('sync-status');
+  if(ok){
+    el.className = 'sync ok';
+    el.textContent = 'Live \u00B7 synced ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  } else {
+    el.className = 'sync bad';
+    el.textContent = 'Offline \u00B7 retrying' + (msg ? ' (' + msg + ')' : '');
+  }
+}
+
+function applyServerState(s){
+  const settings = s.settings || { numSets: 4, playersPerSet: 6 };
+  const a = {};
+  for(let i = 1; i <= settings.numSets; i++){
+    a[i] = (s.assignments && s.assignments[i]) ? s.assignments[i].slice() : [];
+  }
+  state = {
+    players: s.players || [],
+    assignments: a,
+    settings,
+    drawConfirmed: !!s.drawConfirmed,
+    purchases: s.purchases || []
+  };
+  isAdmin = !!s.isAdmin;
+}
+
+// True while someone is typing in a player-row box, so a background refresh
+// doesn't wipe what they are typing.
+function isEditing(){
+  const a = document.activeElement;
+  if(!a || a === document.body || !a.closest) return false;
+  return !!a.closest('#player-list') && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox';
+}
+
+let lastSig = '';
+let refreshing = false;
+async function refresh(force){
+  if(refreshing && !force) return;
+  refreshing = true;
+  try{
+    const s = await rpc('get_state', { p_pw: adminPw });
+    setSync(true);
+    if(adminPw && !s.isAdmin){
+      adminPw = null;
+      force = true;
+      showToast('Admin session ended - please log in again');
+    }
+    const sig = JSON.stringify(s);
+    if(!appShown){
+      document.getElementById('loading').style.display = 'none';
+      document.getElementById('app').style.display = 'block';
+      appShown = true;
+      force = true;
+    }
+    if(!force && sig === lastSig) return;
+    if(!force && isEditing()) return;
+    lastSig = sig;
+    applyServerState(s);
+    render();
+  }catch(e){
+    setSync(false, e && e.message ? e.message : '');
+    if(!appShown){
+      const l = document.getElementById('loading');
+      l.className = 'loading error';
+      l.textContent = "Can't reach the server: " + (e && e.message ? e.message : 'unknown error') +
+        ". Check the URL and key at the top of the script, and that the SQL setup has been run. Retrying…";
+    }
+  }finally{
+    refreshing = false;
+  }
+}
+
+// ---------------------------------------------------------------------
+//  Rating + WhatsApp helpers (admin-only data)
+// ---------------------------------------------------------------------
 function ratingNum(p){
   const r = parseFloat(p && p.rating);
   return isNaN(r) ? null : r;
@@ -767,57 +890,6 @@ function sortedPlayers(){
   );
 }
 
-// ---- Persistence: plain localStorage, works natively in any real browser ----
-function saveState(){
-  try{
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    return true;
-  }catch(e){
-    showToast('Save error: ' + (e && e.message ? e.message : String(e)));
-    return false;
-  }
-}
-
-function applyLoadedState(parsed){
-  state = {
-    players: parsed.players || [],
-    assignments: parsed.assignments || {1:[],2:[],3:[],4:[]},
-    settings: parsed.settings || { numSets: 4, playersPerSet: 6 },
-    drawConfirmed: !!parsed.drawConfirmed,
-    purchases: parsed.purchases || state.purchases || []
-  };
-  document.getElementById('num-sets-input').value = state.settings.numSets;
-  document.getElementById('per-set-input').value = state.settings.playersPerSet;
-}
-
-function loadState(){
-  try{
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if(raw){
-      applyLoadedState(JSON.parse(raw));
-    } else {
-      document.getElementById('num-sets-input').value = state.settings.numSets;
-      document.getElementById('per-set-input').value = state.settings.playersPerSet;
-    }
-  }catch(e){
-    document.getElementById('num-sets-input').value = state.settings.numSets;
-    document.getElementById('per-set-input').value = state.settings.playersPerSet;
-  }
-  document.getElementById('loading').style.display = 'none';
-  document.getElementById('app').style.display = 'block';
-  render();
-}
-
-// Keep multiple tabs/windows on the same browser in sync automatically.
-window.addEventListener('storage', (e) => {
-  if(e.key === STORAGE_KEY && e.newValue){
-    try{
-      applyLoadedState(JSON.parse(e.newValue));
-      render();
-    }catch(err){ /* ignore malformed external write */ }
-  }
-});
-
 function playerSetNumber(playerId){
   for(const setNum of Object.keys(state.assignments)){
     if(state.assignments[setNum].includes(playerId)) return setNum;
@@ -825,8 +897,20 @@ function playerSetNumber(playerId){
   return null;
 }
 
+// ---------------------------------------------------------------------
+//  Rendering
+// ---------------------------------------------------------------------
+let searchTerm = '';
+let showPresentNames = false;
+
 function render(){
   document.getElementById('player-count').textContent = state.players.length;
+
+  // settings boxes (don't overwrite while the admin is typing in them)
+  const nsEl = document.getElementById('num-sets-input');
+  const psEl = document.getElementById('per-set-input');
+  if(document.activeElement !== nsEl) nsEl.value = state.settings.numSets;
+  if(document.activeElement !== psEl) psEl.value = state.settings.playersPerSet;
 
   const list = document.getElementById('player-list');
   const term = searchTerm.trim().toLowerCase();
@@ -835,6 +919,7 @@ function render(){
   document.getElementById('list-hint').textContent = isAdmin
     ? 'Ranked by total draws played (most first). Tap a role badge to switch Forward / Defend.'
     : 'Ranked by total draws played (most first).';
+
   if(state.players.length === 0){
     list.innerHTML = '<div class="empty">No players yet — add the first name above.</div>';
   } else if(visiblePlayers.length === 0){
@@ -885,7 +970,7 @@ function render(){
             <input type="checkbox" data-id="${p.id}" class="present-check" ${p.present ? 'checked' : ''} ${p.blocked ? 'disabled' : ''}/>
             Present
           </label>
-          <button class="remove-x" data-id="${p.id}" title="Delete member">&times;</button>
+          ${isAdmin ? `<button class="remove-x" data-id="${p.id}" title="Delete member">&times;</button>` : ''}
         </div>
         ${adminLine}
       `;
@@ -898,7 +983,7 @@ function render(){
   const numSets = state.settings.numSets;
   const perSet = state.settings.playersPerSet;
   const fb = defaultRating();
-  for(let i=1;i<=numSets;i++){
+  for(let i = 1; i <= numSets; i++){
     const ids = state.assignments[i] || [];
     const card = document.createElement('div');
     card.className = 'set-card';
@@ -918,8 +1003,7 @@ function render(){
     grid.appendChild(card);
   }
 
-  const banner = document.getElementById('confirmed-banner');
-  banner.innerHTML = state.drawConfirmed
+  document.getElementById('confirmed-banner').innerHTML = state.drawConfirmed
     ? '<div class="confirmed-banner">This draw has been confirmed and sealed. Start a new matchday to draw again.</div>'
     : '';
   document.getElementById('draw-btn').disabled = state.drawConfirmed;
@@ -948,71 +1032,64 @@ function render(){
     el.style.display = isAdmin ? '' : 'none';
   });
 
+  wirePlayerRows();
+}
+
+function wirePlayerRows(){
   document.querySelectorAll('.ticket-input').forEach(inp => {
-    inp.onchange = (e) => {
+    inp.onchange = async (e) => {
       if(!isAdmin) return;
       const id = e.target.dataset.id;
       const p = state.players.find(pl => pl.id === id);
       if(!p) return;
       let val = parseInt(e.target.value, 10);
       if(isNaN(val) || val < 0) val = 0;
-      p.tickets = val;
+      val = Math.min(99, val);
       const wasBlocked = p.blocked;
-      p.blocked = p.tickets <= 0;
-      if(p.blocked){ p.present = false; }
-      saveState();
-      render();
-      if(p.blocked && !wasBlocked){ showToast(`${p.name} is out of tickets and has been blocked`); }
+      const name = p.name;
+      const ok = await act('admin_update_player', { p_pw: adminPw, p_id: id, p_fields: { tickets: val } });
+      if(ok && val <= 0 && !wasBlocked){ showToast(`${name} is out of tickets and has been blocked`); }
     };
   });
   document.querySelectorAll('.wa-input').forEach(inp => {
     inp.onchange = (e) => {
       if(!isAdmin) return;
-      const p = state.players.find(pl => pl.id === e.target.dataset.id);
-      if(!p) return;
-      p.whatsapp = e.target.value.trim();
-      saveState();
-      render();
+      act('admin_update_player', { p_pw: adminPw, p_id: e.target.dataset.id, p_fields: { whatsapp: e.target.value.trim() } });
     };
   });
   document.querySelectorAll('.rating-input').forEach(inp => {
     inp.onchange = (e) => {
       if(!isAdmin) return;
-      const p = state.players.find(pl => pl.id === e.target.dataset.id);
-      if(!p) return;
       const v = parseFloat(e.target.value);
-      p.rating = isNaN(v) ? null : Math.min(10, Math.max(1, v));
-      saveState();
-      render();
+      const rating = isNaN(v) ? null : Math.min(10, Math.max(1, v));
+      act('admin_update_player', { p_pw: adminPw, p_id: e.target.dataset.id, p_fields: { rating } });
     };
   });
   document.querySelectorAll('.played-input').forEach(inp => {
     inp.onchange = (e) => {
       if(!isAdmin) return;
-      const p = state.players.find(pl => pl.id === e.target.dataset.id);
-      if(!p) return;
       const v = parseInt(e.target.value, 10);
-      p.played = isNaN(v) || v < 0 ? 0 : Math.min(999, v);
-      saveState();
-      render();
+      const played = isNaN(v) || v < 0 ? 0 : Math.min(999, v);
+      act('admin_update_player', { p_pw: adminPw, p_id: e.target.dataset.id, p_fields: { played } });
     };
   });
   document.querySelectorAll('.present-check').forEach(cb => {
     cb.onchange = (e) => {
       const id = e.target.dataset.id;
       const p = state.players.find(pl => pl.id === id);
-      if(p && !p.blocked){ p.present = e.target.checked; saveState(); render(); }
+      if(!p || p.blocked){ render(); return; }
+      act('set_present', { p_id: id, p_present: e.target.checked });
     };
   });
   document.querySelectorAll('.remove-x').forEach(btn => {
     btn.onclick = (e) => {
+      if(!isAdmin) return;
       const id = e.target.dataset.id;
-      state.players = state.players.filter(p => p.id !== id);
-      for(const k of Object.keys(state.assignments)){
-        state.assignments[k] = state.assignments[k].filter(pid => pid !== id);
-      }
-      saveState();
-      render();
+      const p = state.players.find(pl => pl.id === id);
+      if(!p) return;
+      showConfirm(`Delete ${p.name}? Their tickets, draws played and any set place will be removed for everyone.`, () => {
+        act('admin_delete_player', { p_pw: adminPw, p_id: id }, `${p.name} deleted`);
+      });
     };
   });
 }
@@ -1023,72 +1100,89 @@ document.getElementById('player-list').addEventListener('click', (e) => {
   if(!el || !isAdmin) return;
   const p = state.players.find(x => x.id === el.dataset.roleId);
   if(!p) return;
-  p.role = p.role === 'defend' ? 'forward' : 'defend';
-  saveState();
-  render();
-  showToast(`${p.name} is now ${p.role === 'defend' ? 'Defend' : 'Forward'}`);
+  const newRole = p.role === 'defend' ? 'forward' : 'defend';
+  act('admin_update_player', { p_pw: adminPw, p_id: p.id, p_fields: { role: newRole } },
+      `${p.name} is now ${newRole === 'defend' ? 'Defend' : 'Forward'}`);
 });
 
-function escapeHtml(str){
-  const d = document.createElement('div');
-  d.textContent = str;
-  return d.innerHTML;
-}
-
-document.getElementById('add-btn').onclick = () => {
+// ---------------------------------------------------------------------
+//  Players
+// ---------------------------------------------------------------------
+document.getElementById('add-btn').onclick = async () => {
   const input = document.getElementById('name-input');
   const roleInput = document.getElementById('role-input');
   const name = input.value.trim();
-  if(!name){ return; }
+  if(!name) return;
   if(state.players.some(p => p.name.toLowerCase() === name.toLowerCase())){
     showToast('That name is already on the list');
     return;
   }
-
-  let whatsapp = '';
-  let rating = null;
-  if(isAdmin){
-    const waInput = document.getElementById('whatsapp-input');
-    const ratingInput = document.getElementById('rating-input');
-    whatsapp = waInput.value.trim();
-    const r = parseFloat(ratingInput.value);
-    rating = isNaN(r) ? null : Math.min(10, Math.max(1, r));
-    waInput.value = '';
-    ratingInput.value = '';
+  try{
+    const id = await rpc('add_player', { p_name: name, p_role: roleInput.value });
+    if(isAdmin){
+      const waInput = document.getElementById('whatsapp-input');
+      const ratingInput = document.getElementById('rating-input');
+      const fields = {};
+      if(waInput.value.trim()) fields.whatsapp = waInput.value.trim();
+      const r = parseFloat(ratingInput.value);
+      if(!isNaN(r)) fields.rating = Math.min(10, Math.max(1, r));
+      if(Object.keys(fields).length){
+        await rpc('admin_update_player', { p_pw: adminPw, p_id: id, p_fields: fields });
+      }
+      waInput.value = '';
+      ratingInput.value = '';
+    }
+    input.value = '';
+    await refresh(true);
+  }catch(e){
+    showToast(e && e.message ? e.message : 'Could not add player');
   }
-
-  state.players.push({
-    id: uid(),
-    name,
-    role: roleInput.value === 'defend' ? 'defend' : 'forward',
-    tickets: 0,
-    present: false,
-    blocked: true,
-    played: 0,
-    whatsapp,
-    rating
-  });
-  input.value = '';
-  saveState();
-  render();
 };
 
 document.getElementById('name-input').addEventListener('keydown', (e) => {
   if(e.key === 'Enter'){ document.getElementById('add-btn').click(); }
 });
 
-let searchTerm = '';
 document.getElementById('search-input').addEventListener('input', (e) => {
   searchTerm = e.target.value;
   render();
 });
 
-let showPresentNames = false;
 document.getElementById('toggle-present-btn').onclick = () => {
   showPresentNames = !showPresentNames;
   render();
 };
 
+// ---------------------------------------------------------------------
+//  Custom in-app confirm dialog
+// ---------------------------------------------------------------------
+let pendingConfirmAction = null;
+function showConfirm(message, action){
+  document.getElementById('confirm-message').textContent = message;
+  pendingConfirmAction = action;
+  document.getElementById('confirm-overlay').classList.add('show');
+}
+function hideConfirm(){
+  document.getElementById('confirm-overlay').classList.remove('show');
+  pendingConfirmAction = null;
+}
+document.getElementById('confirm-cancel-btn').onclick = hideConfirm;
+document.getElementById('confirm-ok-btn').onclick = () => {
+  const action = pendingConfirmAction;
+  hideConfirm();
+  if(action){ action(); }
+};
+
+// ---------------------------------------------------------------------
+//  Rating-balanced draw (runs in the admin's browser, because only the
+//  admin can see ratings)
+//  1. Sets still fill in order: Set 1 up to its limit, then Set 2, ...
+//  2. Players are placed at random, then swapped between sets until every
+//     set's combined rating is as close to the others as possible
+//     (compared per player, so a partly-filled last set is still fair).
+//     Forward/defend balance is a secondary goal.
+//  3. 15 random restarts are tried and the most balanced result is kept.
+// ---------------------------------------------------------------------
 function shuffle(arr){
   const a = [...arr];
   for(let i = a.length - 1; i > 0; i--){
@@ -1098,14 +1192,6 @@ function shuffle(arr){
   return a;
 }
 
-// Rating-balanced draw.
-// 1. Sets still fill in order: Set 1 up to its limit, then Set 2, and so on.
-// 2. Which players land in which set is then optimised: players are placed at
-//    random, then swapped between sets until every set's combined rating is as
-//    close to the others as possible (compared per player, so a partly-filled
-//    last set is still fair). Forward/defend balance is a secondary goal.
-// 3. 15 random restarts are tried and the most balanced result is kept, so the
-//    draw stays random while always being as even as possible.
 function distributeBalanced(newIds){
   const numSets = state.settings.numSets;
   const perSet = state.settings.playersPerSet;
@@ -1119,7 +1205,6 @@ function distributeBalanced(newIds){
     return !!p && p.role !== 'defend';
   };
 
-  // Work out how many new players each set can take, in order.
   const sets = [];
   let remaining = newIds.length;
   for(let s = 1; s <= numSets && remaining > 0; s++){
@@ -1173,7 +1258,6 @@ function distributeBalanced(newIds){
     sets.forEach(S => { S.members = order.slice(idx, idx + S.take); idx += S.take; });
 
     if(sets.length > 1){
-      // Random swaps (sideways moves allowed) for variety...
       for(let k = 0; k < 1500; k++){
         const a = Math.floor(Math.random() * sets.length);
         let b = Math.floor(Math.random() * (sets.length - 1));
@@ -1181,7 +1265,6 @@ function distributeBalanced(newIds){
         const A = sets[a], B = sets[b];
         trySwap(A, Math.floor(Math.random() * A.members.length), B, Math.floor(Math.random() * B.members.length), true);
       }
-      // ...then a full sweep until no swap improves the balance.
       let improved = true, guard = 0;
       while(improved && guard++ < 40){
         improved = false;
@@ -1208,8 +1291,8 @@ function distributeBalanced(newIds){
   return { placed: pool.length, overflow };
 }
 
-document.getElementById('draw-btn').onclick = () => {
-  if(state.drawConfirmed) return;
+document.getElementById('draw-btn').onclick = async () => {
+  if(!isAdmin || state.drawConfirmed) return;
   const alreadyAssigned = new Set(Object.values(state.assignments).flat());
   const eligible = state.players.filter(p => p.present && !p.blocked && p.tickets > 0 && !alreadyAssigned.has(p.id));
 
@@ -1220,178 +1303,59 @@ document.getElementById('draw-btn').onclick = () => {
 
   const { placed, overflow } = distributeBalanced(eligible.map(p => p.id));
 
-  saveState();
-  render();
-  if(overflow > 0){
-    showToast(`Drew ${placed} player${placed===1?'':'s'} — sets are full, ${overflow} left undrawn`);
-  } else {
-    showToast(`Drew ${placed} player${placed===1?'':'s'} into sets, balanced by rating`);
-  }
-};
+  const payload = {};
+  for(let s = 1; s <= state.settings.numSets; s++){ payload[s] = state.assignments[s] || []; }
 
-// ---- Custom in-app confirm dialog ----
-let pendingConfirmAction = null;
-function showConfirm(message, action){
-  document.getElementById('confirm-message').textContent = message;
-  pendingConfirmAction = action;
-  document.getElementById('confirm-overlay').classList.add('show');
-}
-function hideConfirm(){
-  document.getElementById('confirm-overlay').classList.remove('show');
-  pendingConfirmAction = null;
-}
-document.getElementById('confirm-cancel-btn').onclick = hideConfirm;
-document.getElementById('confirm-ok-btn').onclick = () => {
-  const action = pendingConfirmAction;
-  hideConfirm();
-  if(action){ action(); }
+  const msg = overflow > 0
+    ? `Drew ${placed} player${placed===1?'':'s'} — sets are full, ${overflow} left undrawn`
+    : `Drew ${placed} player${placed===1?'':'s'} into sets, balanced by rating`;
+  await act('admin_save_assignments', { p_pw: adminPw, p_assignments: payload }, msg);
 };
 
 document.getElementById('reset-draw-btn').onclick = () => {
-  if(state.drawConfirmed) return;
+  if(!isAdmin || state.drawConfirmed) return;
   showConfirm('Reset the current draw? All set assignments will be cleared so you can redraw.', () => {
-    const fresh = {};
-    for(let s=1; s<=state.settings.numSets; s++){ fresh[s] = []; }
-    state.assignments = fresh;
-    saveState();
-    render();
-    showToast('Draw reset — ready to redraw');
+    act('admin_reset_draw', { p_pw: adminPw }, 'Draw reset — ready to redraw');
   });
 };
 
 document.getElementById('confirm-draw-btn').onclick = () => {
+  if(!isAdmin) return;
   if(state.drawConfirmed){ showToast('This draw is already confirmed'); return; }
   const assignedIds = Object.values(state.assignments).flat();
   if(assignedIds.length === 0){
     showToast('Nothing to confirm — run the draw first');
     return;
   }
+  const newlyBlocked = assignedIds.filter(id => {
+    const p = state.players.find(x => x.id === id);
+    return p && p.tickets <= 1;
+  }).length;
   showConfirm(`Confirm and seal today's draw? This will use up one ticket for each of the ${assignedIds.length} drawn player(s) and add one to their draws played.`, () => {
-    let newlyBlocked = 0;
-    assignedIds.forEach(id => {
-      const p = state.players.find(pl => pl.id === id);
-      if(!p) return;
-      p.tickets = Math.max(0, p.tickets - 1);
-      p.played = (p.played || 0) + 1;
-      if(p.tickets <= 0 && !p.blocked){ p.blocked = true; newlyBlocked++; }
-      if(p.blocked){ p.present = false; }
-    });
-    state.drawConfirmed = true;
-    saveState();
-    render();
-    showToast(`Draw confirmed for ${assignedIds.length} player${assignedIds.length===1?'':'s'}${newlyBlocked ? ` — ${newlyBlocked} now out of tickets` : ''}`);
+    act('admin_confirm_draw', { p_pw: adminPw },
+      `Draw confirmed for ${assignedIds.length} player${assignedIds.length===1?'':'s'}${newlyBlocked ? ` — ${newlyBlocked} now out of tickets` : ''}`);
   });
 };
 
 document.getElementById('new-matchday-btn').onclick = () => {
+  if(!isAdmin) return;
   showConfirm('Start a new matchday? This clears all sets and unmarks everyone as present.', () => {
-    state.players.forEach(p => { if(!p.blocked){ p.present = false; } });
-    const fresh = {};
-    for(let s=1; s<=state.settings.numSets; s++){ fresh[s] = []; }
-    state.assignments = fresh;
-    state.drawConfirmed = false;
-    saveState();
-    render();
-    showToast('New matchday started — mark who is present to begin the next draw');
+    act('admin_new_matchday', { p_pw: adminPw }, 'New matchday started — mark who is present to begin the next draw');
   });
 };
 
-document.getElementById('save-btn').onclick = () => {
-  if(saveState()) showToast('Saved to this browser');
-};
-
 document.getElementById('apply-settings-btn').onclick = () => {
+  if(!isAdmin) return;
   const numSetsRaw = parseInt(document.getElementById('num-sets-input').value, 10);
   const perSetRaw = parseInt(document.getElementById('per-set-input').value, 10);
-
   const numSets = Math.min(Math.max(isNaN(numSetsRaw) ? state.settings.numSets : numSetsRaw, 1), 20);
   const perSet = Math.min(Math.max(isNaN(perSetRaw) ? state.settings.playersPerSet : perSetRaw, 1), 50);
-
-  const newAssignments = {};
-  for(let s=1; s<=numSets; s++){
-    newAssignments[s] = state.assignments[s] || [];
-    if(newAssignments[s].length > perSet){
-      newAssignments[s] = newAssignments[s].slice(0, perSet);
-    }
-  }
-  state.assignments = newAssignments;
-  state.settings = { numSets, playersPerSet: perSet };
-
-  document.getElementById('num-sets-input').value = numSets;
-  document.getElementById('per-set-input').value = perSet;
-
-  saveState();
-  render();
-  showToast('Settings updated');
+  act('admin_save_settings', { p_pw: adminPw, p_num_sets: numSets, p_per_set: perSet }, 'Settings updated');
 };
 
-// ---- Export / Import code (admin only: the code contains WhatsApp numbers and ratings) ----
-function encodeState(){
-  const payload = {
-    players: state.players,
-    assignments: state.assignments,
-    settings: state.settings,
-    drawConfirmed: state.drawConfirmed
-  };
-  return btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
-}
-
-function openExportModal(){
-  if(!isAdmin) return;
-  const code = encodeState();
-  document.getElementById('data-modal-title').textContent =
-    'Copy this code. Paste it into "Import code" on any other device or browser to load these exact players, tickets, ratings and sets. Keep it private: it contains WhatsApp numbers and ratings.';
-  const ta = document.getElementById('data-textarea');
-  ta.value = code;
-  ta.readOnly = true;
-  const actionBtn = document.getElementById('data-action-btn');
-  actionBtn.textContent = 'Copy';
-  actionBtn.onclick = async () => {
-    ta.focus();
-    ta.select();
-    try{
-      await navigator.clipboard.writeText(code);
-      showToast('Code copied — paste it on the other device');
-    }catch(e){
-      showToast("Couldn't auto-copy — the text is selected, copy it manually");
-    }
-  };
-  document.getElementById('data-overlay').classList.add('show');
-}
-
-function openImportModal(){
-  if(!isAdmin) return;
-  document.getElementById('data-modal-title').textContent =
-    'Paste a previously exported code below, then tap Load.';
-  const ta = document.getElementById('data-textarea');
-  ta.value = '';
-  ta.readOnly = false;
-  const actionBtn = document.getElementById('data-action-btn');
-  actionBtn.textContent = 'Load';
-  actionBtn.onclick = () => {
-    const code = ta.value.trim();
-    if(!code){ showToast('Paste a code first'); return; }
-    try{
-      const parsed = JSON.parse(decodeURIComponent(escape(atob(code))));
-      applyLoadedState(parsed);
-      document.getElementById('data-overlay').classList.remove('show');
-      render();
-      saveState();
-      showToast('Players loaded from code');
-    }catch(e){
-      showToast('That code looks invalid — check it and try again');
-    }
-  };
-  document.getElementById('data-overlay').classList.add('show');
-}
-
-document.getElementById('export-btn').onclick = openExportModal;
-document.getElementById('import-btn').onclick = openImportModal;
-document.getElementById('data-cancel-btn').onclick = () => {
-  document.getElementById('data-overlay').classList.remove('show');
-};
-
-// ================= Ticket purchases =================
+// ---------------------------------------------------------------------
+//  Ticket purchases
+// ---------------------------------------------------------------------
 function fmtNaira(n){ return '\u20A6' + Number(n).toLocaleString(); }
 
 function updateBuyTotal(){
@@ -1459,7 +1423,7 @@ function closeBuyModal(){
   document.getElementById('buy-overlay').classList.remove('show');
 }
 
-// Shrinks the screenshot so many proofs fit inside the browser's storage limit.
+// Shrinks the screenshot so it uploads quickly and stays small on the server.
 function compressImage(file){
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -1529,38 +1493,22 @@ document.getElementById('buy-submit-btn').onclick = async () => {
   if(!isImageFile(file)){ showToast('Please upload an image (screenshot or photo)'); return; }
 
   btn.disabled = true;
-  let proof;
   try{
-    proof = await compressImage(file);
+    const proof = await compressImage(file);
+    await rpc('submit_purchase', { p_player_id: playerId, p_qty: qty, p_proof: proof });
+    closeBuyModal();
+    await refresh(true);
+    showToast('Submitted — waiting for admin approval');
   }catch(err){
-    showToast(err.message || 'Could not process that image');
+    showToast(err && err.message ? err.message : 'Could not submit');
+  }finally{
     btn.disabled = false;
-    return;
   }
-
-  const req = {
-    id: uid(),
-    playerId,
-    playerName: player.name,
-    qty,
-    amount: qty * TICKET_PRICE,
-    proof,
-    status: 'pending',
-    createdAt: Date.now()
-  };
-  state.purchases.push(req);
-  if(!saveState()){
-    state.purchases.pop();
-    btn.disabled = false;
-    return;
-  }
-  btn.disabled = false;
-  closeBuyModal();
-  render();
-  showToast('Submitted — waiting for admin approval');
 };
 
-// ---- Admin login ----
+// ---------------------------------------------------------------------
+//  Admin login (the password is checked on the server)
+// ---------------------------------------------------------------------
 function openAdminModal(){
   document.getElementById('admin-password').value = '';
   document.getElementById('admin-overlay').classList.add('show');
@@ -1569,32 +1517,44 @@ function openAdminModal(){
 function closeAdminModal(){
   document.getElementById('admin-overlay').classList.remove('show');
 }
-document.getElementById('admin-btn').onclick = () => {
+document.getElementById('admin-btn').onclick = async () => {
   if(isAdmin){
-    isAdmin = false;
-    render();
+    adminPw = null;
+    await refresh(true);
     showToast('Logged out');
   } else {
     openAdminModal();
   }
 };
 document.getElementById('admin-cancel-btn').onclick = closeAdminModal;
-document.getElementById('admin-login-btn').onclick = () => {
+document.getElementById('admin-login-btn').onclick = async () => {
   const pw = document.getElementById('admin-password').value;
-  if(pw === ADMIN_PASSWORD){
-    isAdmin = true;
-    closeAdminModal();
-    render();
-    showToast('Admin logged in');
-  } else {
-    showToast('Incorrect password');
+  if(!pw) return;
+  const btn = document.getElementById('admin-login-btn');
+  btn.disabled = true;
+  try{
+    const ok = await rpc('admin_login', { p_pw: pw });
+    if(ok === true){
+      adminPw = pw;
+      closeAdminModal();
+      await refresh(true);
+      showToast('Admin logged in');
+    } else {
+      showToast('Incorrect password');
+    }
+  }catch(e){
+    showToast(e && e.message ? e.message : 'Could not log in');
+  }finally{
+    btn.disabled = false;
   }
 };
 document.getElementById('admin-password').addEventListener('keydown', (e) => {
   if(e.key === 'Enter'){ document.getElementById('admin-login-btn').click(); }
 });
 
-// ---- Purchase list + approval ----
+// ---------------------------------------------------------------------
+//  Purchase list + approval
+// ---------------------------------------------------------------------
 function renderPurchases(){
   const list = document.getElementById('purchase-list');
   const pendingCount = state.purchases.filter(r => r.status === 'pending').length;
@@ -1609,8 +1569,8 @@ function renderPurchases(){
   list.innerHTML = items.map(r => {
     const pill = `<span class="status-pill pill-${r.status}">${r.status}</span>`;
     const when = new Date(r.createdAt).toLocaleString();
-    const thumb = (isAdmin && r.proof)
-      ? `<img class="thumb" src="${r.proof}" alt="Proof" data-action="view" data-id="${r.id}" />`
+    const viewBtn = (isAdmin && r.hasProof)
+      ? `<button class="btn-ghost btn-sm" data-action="view" data-id="${r.id}">View proof</button>`
       : '';
     const actions = (isAdmin && r.status === 'pending')
       ? `<button class="btn-amber btn-sm" data-action="approve" data-id="${r.id}">Approve</button>
@@ -1622,51 +1582,46 @@ function renderPurchases(){
           <span><strong>${escapeHtml(r.playerName)}</strong> &middot; ${r.qty} ticket${r.qty===1?'':'s'} &middot; ${fmtNaira(r.amount)}</span>
           <span class="req-meta">${when}</span>
         </div>
-        <div class="req-actions">${thumb}${pill}${actions}</div>
+        <div class="req-actions">${viewBtn}${pill}${actions}</div>
       </div>`;
   }).join('');
 }
 
-document.getElementById('purchase-list').addEventListener('click', (e) => {
+document.getElementById('purchase-list').addEventListener('click', async (e) => {
   const el = e.target.closest('[data-action]');
   if(!el || !isAdmin) return;
-  const r = state.purchases.find(x => x.id === el.dataset.id);
-  if(!r) return;
+  const id = el.dataset.id;
   const action = el.dataset.action;
 
   if(action === 'view'){
-    if(!r.proof) return;
-    document.getElementById('proof-img').src = r.proof;
-    document.getElementById('proof-overlay').classList.add('show');
+    try{
+      const proof = await rpc('admin_get_proof', { p_pw: adminPw, p_id: id });
+      if(!proof){ showToast('No proof image on file'); return; }
+      document.getElementById('proof-img').src = proof;
+      document.getElementById('proof-overlay').classList.add('show');
+    }catch(err){
+      showToast(err && err.message ? err.message : 'Could not load the proof');
+    }
     return;
   }
-  if(r.status !== 'pending') return;
 
-  if(action === 'approve'){
-    const p = state.players.find(x => x.id === r.playerId);
-    if(!p){
-      r.status = 'rejected';
-      r.proof = null;
-      saveState();
-      render();
+  const r = state.purchases.find(x => x.id === id);
+  if(!r || r.status !== 'pending') return;
+
+  try{
+    const result = await rpc('admin_review_purchase', { p_pw: adminPw, p_id: id, p_approve: action === 'approve' });
+    await refresh(true);
+    if(result === 'approved'){
+      const p = state.players.find(x => x.id === r.playerId);
+      showToast(p ? `Approved — ${p.name} now has ${p.tickets} ticket${p.tickets===1?'':'s'}` : 'Approved');
+    } else if(result === 'closed'){
       showToast('That player no longer exists — request closed');
-      return;
+    } else {
+      showToast('Purchase rejected');
     }
-    p.tickets = (p.tickets || 0) + r.qty;
-    if(p.tickets > 0){ p.blocked = false; }
-    r.status = 'approved';
-    r.reviewedAt = Date.now();
-    r.proof = null; // free up browser storage once reviewed
-    saveState();
-    render();
-    showToast(`Approved — ${p.name} now has ${p.tickets} ticket${p.tickets===1?'':'s'}`);
-  } else if(action === 'reject'){
-    r.status = 'rejected';
-    r.reviewedAt = Date.now();
-    r.proof = null;
-    saveState();
-    render();
-    showToast('Purchase rejected');
+  }catch(err){
+    showToast(err && err.message ? err.message : 'Could not update the request');
+    await refresh(true);
   }
 });
 
@@ -1674,7 +1629,20 @@ document.getElementById('proof-close-btn').onclick = () => {
   document.getElementById('proof-overlay').classList.remove('show');
 };
 
-loadState();
+// ---------------------------------------------------------------------
+//  Start + live sync
+// ---------------------------------------------------------------------
+if(!CONFIGURED){
+  const l = document.getElementById('loading');
+  l.className = 'loading error';
+  l.textContent = 'Not connected yet. Open this file, paste your Supabase project URL and key at the top of the script, then redeploy.';
+  document.getElementById('sync-status').textContent = 'Not connected';
+} else {
+  refresh(true);
+  setInterval(() => { if(!document.hidden) refresh(false); }, POLL_MS);
+  document.addEventListener('visibilitychange', () => { if(!document.hidden) refresh(false); });
+  window.addEventListener('online', () => refresh(false));
+}
 </script>
 </body>
 </html>
