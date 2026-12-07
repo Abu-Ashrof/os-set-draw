@@ -192,6 +192,15 @@
     padding:2px 6px;
     border-radius:4px;
   }
+  .time-tag{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:10px;
+    color:var(--green);
+    background:rgba(46,125,50,0.10);
+    padding:2px 6px;
+    border-radius:4px;
+    white-space:nowrap;
+  }
   .badge-set{
     font-family:'IBM Plex Mono', monospace;
     font-size:11px;
@@ -228,6 +237,8 @@
   }
   .presence-toggle input{width:16px;height:16px;accent-color:var(--amber);cursor:pointer;}
   .presence-toggle.is-disabled{opacity:0.4;cursor:not-allowed;}
+  .presence-toggle.is-locked{cursor:not-allowed;}
+  .presence-toggle.is-locked input{cursor:not-allowed;}
   .ticket-field{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink);}
   .ticket-field input{
     width:52px;
@@ -463,8 +474,9 @@
   .present-name-item{
     display:flex;align-items:center;justify-content:space-between;
     background:#FAFAF8;border:1px solid var(--line);border-radius:6px;
-    padding:7px 10px;font-size:13px;color:var(--ink);
+    padding:7px 10px;font-size:13px;color:var(--ink);gap:8px;
   }
+  .present-name-item .nm{display:flex;align-items:center;gap:6px;}
 
   /* ---- Ticket purchase ---- */
   .form-row{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;}
@@ -546,6 +558,10 @@
   .pill-approved{background:rgba(46,125,50,0.10);color:var(--green);}
   .pill-rejected{background:var(--alert-soft);color:var(--alert);}
   #proof-img{max-width:100%;max-height:80vh;border-radius:8px;display:block;margin:0 auto;}
+
+  /* ---- Transaction history ---- */
+  .filter-row{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;}
+  .hist-summary{font-family:'IBM Plex Mono', monospace;font-size:11px;color:var(--muted);margin-bottom:10px;}
 </style>
 </head>
 <body>
@@ -579,6 +595,7 @@
       <h2>Tickets <span class="count" id="pending-count">0</span></h2>
       <div class="draw-controls" style="margin-top:0;">
         <button class="btn-amber" id="buy-btn">Buy tickets</button>
+        <button class="btn-ghost" id="history-btn">Transaction history</button>
         <button class="btn-ghost" id="admin-btn">Admin login</button>
       </div>
       <div id="purchase-list" style="margin-top:14px;"></div>
@@ -605,6 +622,7 @@
 
     <div class="panel">
       <h2>Draw</h2>
+      <div id="present-closed-banner"></div>
       <div class="present-summary">
         <span class="stat" id="present-summary-text">0 present &middot; 0F &middot; 0D</span>
         <button class="btn-ghost" id="toggle-present-btn">Show names</button>
@@ -612,6 +630,7 @@
       <div id="present-names-list" style="display:none;"></div>
       <div class="draw-controls admin-only" style="display:none;">
         <button class="btn-amber" id="draw-btn">Run the draw</button>
+        <button class="btn-ghost" id="toggle-open-btn">Stop marking present</button>
         <button class="btn-ghost" id="new-matchday-btn">Start new matchday</button>
       </div>
     </div>
@@ -681,6 +700,23 @@
   </div>
 </div>
 
+<!-- Transaction history (visible to everyone) -->
+<div class="confirm-overlay" id="history-overlay">
+  <div class="confirm-box" style="max-width:520px;max-height:90vh;display:flex;flex-direction:column;">
+    <p style="font-weight:600;font-size:16px;margin-bottom:10px;">Transaction history</p>
+    <div class="filter-row" id="history-filters">
+      <button class="btn-amber btn-sm" data-filter="all">All</button>
+      <button class="btn-ghost btn-sm" data-filter="approved">Approved</button>
+      <button class="btn-ghost btn-sm" data-filter="rejected">Rejected</button>
+    </div>
+    <div class="hist-summary" id="hist-summary"></div>
+    <div id="history-list" style="overflow-y:auto;flex:1;min-height:80px;"></div>
+    <div class="confirm-actions" style="margin-top:12px;">
+      <button class="btn-ghost" id="history-close-btn">Close</button>
+    </div>
+  </div>
+</div>
+
 <!-- Admin login -->
 <div class="confirm-overlay" id="admin-overlay">
   <div class="confirm-box">
@@ -712,8 +748,8 @@
 //  put in a public page). Never paste the "service_role" key.
 //    Supabase dashboard -> Project Settings -> API
 // =====================================================================
-  const SUPABASE_URL_RAW = 'https://vubkqxfqriigozupqkgt.supabase.co';
-const SUPABASE_KEY     = 'sb_publishable_1CtriUTxGMSn0YyJsPJIsQ_ezyImRBv';
+const SUPABASE_URL_RAW = 'PASTE_YOUR_SUPABASE_PROJECT_URL_HERE';   // e.g. https://abcdxyz.supabase.co
+const SUPABASE_KEY     = 'PASTE_YOUR_SUPABASE_ANON_OR_PUBLISHABLE_KEY_HERE';
 const POLL_MS = 3000; // how often every browser checks for changes
 
 const SUPABASE_URL = SUPABASE_URL_RAW.replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
@@ -723,8 +759,18 @@ const CONFIGURED = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_URL.indexOf('PAS
 const TICKET_PRICE = 100;
 const ROLE_WEIGHT = 0.25; // rating balance takes priority; role balance is the tie-breaker
 
+// ---- Admin session: a random token kept in this browser. The server accepts
+// it for 12 hours after the admin last used the app, then it stops working.
+const ADMIN_STORE = 'matchday-admin-session-v1';
+function loadAdminToken(){ try{ return localStorage.getItem(ADMIN_STORE) || null; }catch(e){ return null; } }
+function saveAdminToken(t){
+  try{
+    if(t) localStorage.setItem(ADMIN_STORE, t); else localStorage.removeItem(ADMIN_STORE);
+  }catch(e){ /* storage unavailable: admin will just log in again next visit */ }
+}
+
 let isAdmin = false;
-let adminPw = null; // kept in memory only; the admin logs in again after a page reload
+let adminToken = loadAdminToken();
 let appShown = false;
 
 let state = {
@@ -732,6 +778,7 @@ let state = {
   assignments: {1:[],2:[],3:[],4:[]},
   settings: { numSets: 4, playersPerSet: 6 },
   drawConfirmed: false,
+  presentOpen: true,
   purchases: []
 };
 
@@ -747,6 +794,17 @@ function escapeHtml(str){
   const d = document.createElement('div');
   d.textContent = str == null ? '' : String(str);
   return d.innerHTML;
+}
+
+// "07:42 AM" for today, "03 Dec 07:42 AM" for another day
+function fmtTime(ms){
+  const d = new Date(ms);
+  const t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if(d.toDateString() === new Date().toDateString()) return t;
+  return d.toLocaleDateString([], { day: '2-digit', month: 'short' }) + ' ' + t;
+}
+function fmtDateTime(ms){
+  return new Date(ms).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
 // ---------------------------------------------------------------------
@@ -806,6 +864,7 @@ function applyServerState(s){
     assignments: a,
     settings,
     drawConfirmed: !!s.drawConfirmed,
+    presentOpen: s.presentOpen !== false,
     purchases: s.purchases || []
   };
   isAdmin = !!s.isAdmin;
@@ -825,13 +884,15 @@ async function refresh(force){
   if(refreshing && !force) return;
   refreshing = true;
   try{
-    const s = await rpc('get_state', { p_pw: adminPw });
+    const s = await rpc('get_state', { p_pw: adminToken });
     setSync(true);
-    if(adminPw && !s.isAdmin){
-      adminPw = null;
+    if(adminToken && !s.isAdmin){
+      adminToken = null;
+      saveAdminToken(null);
       force = true;
-      showToast('Admin session ended - please log in again');
+      showToast('Admin session expired - please log in again');
     }
+    if(historyOpen) loadHistory(true);
     const sig = JSON.stringify(s);
     if(!appShown){
       document.getElementById('loading').style.display = 'none';
@@ -856,6 +917,19 @@ async function refresh(force){
     refreshing = false;
   }
 }
+
+// Keeps the admin session alive while the admin is actually using the page.
+let lastTouch = 0;
+function noteActivity(){
+  if(!adminToken) return;
+  const now = Date.now();
+  if(now - lastTouch < 5 * 60 * 1000) return;
+  lastTouch = now;
+  rpc('admin_touch', { p_pw: adminToken }).catch(() => {});
+}
+['pointerdown', 'keydown', 'touchstart'].forEach(ev =>
+  document.addEventListener(ev, noteActivity, { passive: true })
+);
 
 // ---------------------------------------------------------------------
 //  Rating + WhatsApp helpers (admin-only data)
@@ -918,7 +992,7 @@ function render(){
   const visiblePlayers = term ? ranked.filter(p => p.name.toLowerCase().includes(term)) : ranked;
   document.getElementById('list-hint').textContent = isAdmin
     ? 'Ranked by total draws played (most first). Tap a role badge to switch Forward / Defend.'
-    : 'Ranked by total draws played (most first).';
+    : 'Ranked by total draws played (most first). Once marked present, only the admin can unmark.';
 
   if(state.players.length === 0){
     list.innerHTML = '<div class="empty">No players yet — add the first name above.</div>';
@@ -933,6 +1007,18 @@ function render(){
       const roleClass = p.role === 'defend' ? 'role-defend' : 'role-forward';
       const roleLabel = p.role === 'defend' ? 'Defend' : 'Forward';
       const rank = ranked.indexOf(p) + 1;
+
+      // Who may tick / untick "Present"
+      const canToggle = isAdmin ? !(p.blocked && !p.present)
+                                : (!p.present && !p.blocked && state.presentOpen);
+      let lockTitle = '';
+      if(!isAdmin){
+        if(p.present) lockTitle = 'Only the admin can unmark';
+        else if(!state.presentOpen) lockTitle = 'Marking present is closed';
+        else if(p.blocked) lockTitle = 'No tickets left';
+      }
+      const toggleClass = canToggle ? '' : (p.present ? 'is-locked' : 'is-disabled');
+
       let adminLine = '';
       if(isAdmin){
         const waDigits = normalizeWhatsapp(p.whatsapp);
@@ -966,9 +1052,10 @@ function render(){
             <label for="ticket-${p.id}">Tickets</label>
             <input id="ticket-${p.id}" type="number" min="0" max="99" data-id="${p.id}" class="ticket-input" value="${p.tickets}" ${isAdmin ? '' : 'disabled title="Tickets are added when a purchase is approved"'} />
           </div>
-          <label class="presence-toggle ${p.blocked ? 'is-disabled' : ''}">
-            <input type="checkbox" data-id="${p.id}" class="present-check" ${p.present ? 'checked' : ''} ${p.blocked ? 'disabled' : ''}/>
+          <label class="presence-toggle ${toggleClass}" ${lockTitle ? `title="${lockTitle}"` : ''}>
+            <input type="checkbox" data-id="${p.id}" class="present-check" ${p.present ? 'checked' : ''} ${canToggle ? '' : 'disabled'}/>
             Present
+            ${p.present && p.presentAt ? `<span class="time-tag">${fmtTime(p.presentAt)}</span>` : ''}
           </label>
           ${isAdmin ? `<button class="remove-x" data-id="${p.id}" title="Delete member">&times;</button>` : ''}
         </div>
@@ -1009,6 +1096,13 @@ function render(){
   document.getElementById('draw-btn').disabled = state.drawConfirmed;
   document.getElementById('reset-draw-btn').disabled = state.drawConfirmed;
 
+  // Marking-present switch
+  document.getElementById('present-closed-banner').innerHTML = state.presentOpen
+    ? ''
+    : '<div class="confirmed-banner">Marking present is closed by the admin.</div>';
+  document.getElementById('toggle-open-btn').textContent = state.presentOpen ? 'Stop marking present' : 'Resume marking present';
+
+  // Present summary + names in the order players marked present
   const presentPlayers = state.players.filter(p => p.present);
   const presentF = presentPlayers.filter(p => p.role !== 'defend').length;
   const presentD = presentPlayers.filter(p => p.role === 'defend').length;
@@ -1017,9 +1111,11 @@ function render(){
   document.getElementById('toggle-present-btn').textContent = showPresentNames ? 'Hide names' : 'Show names';
   const namesList = document.getElementById('present-names-list');
   if(showPresentNames){
+    const byTime = [...presentPlayers].sort((a,b) =>
+      (a.presentAt || 0) - (b.presentAt || 0) || a.name.localeCompare(b.name));
     namesList.style.display = 'flex';
-    namesList.innerHTML = presentPlayers.length
-      ? presentPlayers.map(p => `<div class="present-name-item"><span>${escapeHtml(p.name)}</span><span class="role-badge ${p.role==='defend'?'role-defend':'role-forward'}">${p.role==='defend'?'D':'F'}</span></div>`).join('')
+    namesList.innerHTML = byTime.length
+      ? byTime.map((p,i) => `<div class="present-name-item"><span class="nm"><span class="sn">${i+1}.</span>${escapeHtml(p.name)}</span><span class="li-right"><span class="time-tag">${p.presentAt ? fmtTime(p.presentAt) : '\u2014'}</span><span class="role-badge ${p.role==='defend'?'role-defend':'role-forward'}">${p.role==='defend'?'D':'F'}</span></span></div>`).join('')
       : '<div class="empty">No players marked present yet.</div>';
   } else {
     namesList.style.display = 'none';
@@ -1047,14 +1143,14 @@ function wirePlayerRows(){
       val = Math.min(99, val);
       const wasBlocked = p.blocked;
       const name = p.name;
-      const ok = await act('admin_update_player', { p_pw: adminPw, p_id: id, p_fields: { tickets: val } });
+      const ok = await act('admin_update_player', { p_pw: adminToken, p_id: id, p_fields: { tickets: val } });
       if(ok && val <= 0 && !wasBlocked){ showToast(`${name} is out of tickets and has been blocked`); }
     };
   });
   document.querySelectorAll('.wa-input').forEach(inp => {
     inp.onchange = (e) => {
       if(!isAdmin) return;
-      act('admin_update_player', { p_pw: adminPw, p_id: e.target.dataset.id, p_fields: { whatsapp: e.target.value.trim() } });
+      act('admin_update_player', { p_pw: adminToken, p_id: e.target.dataset.id, p_fields: { whatsapp: e.target.value.trim() } });
     };
   });
   document.querySelectorAll('.rating-input').forEach(inp => {
@@ -1062,7 +1158,7 @@ function wirePlayerRows(){
       if(!isAdmin) return;
       const v = parseFloat(e.target.value);
       const rating = isNaN(v) ? null : Math.min(10, Math.max(1, v));
-      act('admin_update_player', { p_pw: adminPw, p_id: e.target.dataset.id, p_fields: { rating } });
+      act('admin_update_player', { p_pw: adminToken, p_id: e.target.dataset.id, p_fields: { rating } });
     };
   });
   document.querySelectorAll('.played-input').forEach(inp => {
@@ -1070,15 +1166,21 @@ function wirePlayerRows(){
       if(!isAdmin) return;
       const v = parseInt(e.target.value, 10);
       const played = isNaN(v) || v < 0 ? 0 : Math.min(999, v);
-      act('admin_update_player', { p_pw: adminPw, p_id: e.target.dataset.id, p_fields: { played } });
+      act('admin_update_player', { p_pw: adminToken, p_id: e.target.dataset.id, p_fields: { played } });
     };
   });
   document.querySelectorAll('.present-check').forEach(cb => {
     cb.onchange = (e) => {
       const id = e.target.dataset.id;
       const p = state.players.find(pl => pl.id === id);
-      if(!p || p.blocked){ render(); return; }
-      act('set_present', { p_id: id, p_present: e.target.checked });
+      if(!p){ render(); return; }
+      if(isAdmin){
+        act('admin_set_present', { p_pw: adminToken, p_id: id, p_present: e.target.checked });
+      } else {
+        // Players can only mark themselves present; unmarking is admin-only.
+        if(!e.target.checked || p.blocked || p.present){ render(); return; }
+        act('set_present', { p_id: id, p_present: true });
+      }
     };
   });
   document.querySelectorAll('.remove-x').forEach(btn => {
@@ -1088,7 +1190,7 @@ function wirePlayerRows(){
       const p = state.players.find(pl => pl.id === id);
       if(!p) return;
       showConfirm(`Delete ${p.name}? Their tickets, draws played and any set place will be removed for everyone.`, () => {
-        act('admin_delete_player', { p_pw: adminPw, p_id: id }, `${p.name} deleted`);
+        act('admin_delete_player', { p_pw: adminToken, p_id: id }, `${p.name} deleted`);
       });
     };
   });
@@ -1101,7 +1203,7 @@ document.getElementById('player-list').addEventListener('click', (e) => {
   const p = state.players.find(x => x.id === el.dataset.roleId);
   if(!p) return;
   const newRole = p.role === 'defend' ? 'forward' : 'defend';
-  act('admin_update_player', { p_pw: adminPw, p_id: p.id, p_fields: { role: newRole } },
+  act('admin_update_player', { p_pw: adminToken, p_id: p.id, p_fields: { role: newRole } },
       `${p.name} is now ${newRole === 'defend' ? 'Defend' : 'Forward'}`);
 });
 
@@ -1127,7 +1229,7 @@ document.getElementById('add-btn').onclick = async () => {
       const r = parseFloat(ratingInput.value);
       if(!isNaN(r)) fields.rating = Math.min(10, Math.max(1, r));
       if(Object.keys(fields).length){
-        await rpc('admin_update_player', { p_pw: adminPw, p_id: id, p_fields: fields });
+        await rpc('admin_update_player', { p_pw: adminToken, p_id: id, p_fields: fields });
       }
       waInput.value = '';
       ratingInput.value = '';
@@ -1309,13 +1411,21 @@ document.getElementById('draw-btn').onclick = async () => {
   const msg = overflow > 0
     ? `Drew ${placed} player${placed===1?'':'s'} — sets are full, ${overflow} left undrawn`
     : `Drew ${placed} player${placed===1?'':'s'} into sets, balanced by rating`;
-  await act('admin_save_assignments', { p_pw: adminPw, p_assignments: payload }, msg);
+  await act('admin_save_assignments', { p_pw: adminToken, p_assignments: payload }, msg);
+};
+
+// Admin: stop / resume players marking themselves present
+document.getElementById('toggle-open-btn').onclick = () => {
+  if(!isAdmin) return;
+  const open = !state.presentOpen;
+  act('admin_set_present_open', { p_pw: adminToken, p_open: open },
+      open ? 'Marking present is open again' : 'Marking present stopped');
 };
 
 document.getElementById('reset-draw-btn').onclick = () => {
   if(!isAdmin || state.drawConfirmed) return;
   showConfirm('Reset the current draw? All set assignments will be cleared so you can redraw.', () => {
-    act('admin_reset_draw', { p_pw: adminPw }, 'Draw reset — ready to redraw');
+    act('admin_reset_draw', { p_pw: adminToken }, 'Draw reset — ready to redraw');
   });
 };
 
@@ -1332,15 +1442,15 @@ document.getElementById('confirm-draw-btn').onclick = () => {
     return p && p.tickets <= 1;
   }).length;
   showConfirm(`Confirm and seal today's draw? This will use up one ticket for each of the ${assignedIds.length} drawn player(s) and add one to their draws played.`, () => {
-    act('admin_confirm_draw', { p_pw: adminPw },
+    act('admin_confirm_draw', { p_pw: adminToken },
       `Draw confirmed for ${assignedIds.length} player${assignedIds.length===1?'':'s'}${newlyBlocked ? ` — ${newlyBlocked} now out of tickets` : ''}`);
   });
 };
 
 document.getElementById('new-matchday-btn').onclick = () => {
   if(!isAdmin) return;
-  showConfirm('Start a new matchday? This clears all sets and unmarks everyone as present.', () => {
-    act('admin_new_matchday', { p_pw: adminPw }, 'New matchday started — mark who is present to begin the next draw');
+  showConfirm('Start a new matchday? This clears all sets, unmarks everyone as present and re-opens marking present.', () => {
+    act('admin_new_matchday', { p_pw: adminToken }, 'New matchday started — players can now mark present');
   });
 };
 
@@ -1350,7 +1460,7 @@ document.getElementById('apply-settings-btn').onclick = () => {
   const perSetRaw = parseInt(document.getElementById('per-set-input').value, 10);
   const numSets = Math.min(Math.max(isNaN(numSetsRaw) ? state.settings.numSets : numSetsRaw, 1), 20);
   const perSet = Math.min(Math.max(isNaN(perSetRaw) ? state.settings.playersPerSet : perSetRaw, 1), 50);
-  act('admin_save_settings', { p_pw: adminPw, p_num_sets: numSets, p_per_set: perSet }, 'Settings updated');
+  act('admin_save_settings', { p_pw: adminToken, p_num_sets: numSets, p_per_set: perSet }, 'Settings updated');
 };
 
 // ---------------------------------------------------------------------
@@ -1507,6 +1617,68 @@ document.getElementById('buy-submit-btn').onclick = async () => {
 };
 
 // ---------------------------------------------------------------------
+//  Transaction history (approved + rejected, visible to everyone)
+// ---------------------------------------------------------------------
+let historyOpen = false;
+let historyData = [];
+let historyFilter = 'all';
+
+async function loadHistory(silent){
+  try{
+    const data = await rpc('get_history', {});
+    historyData = Array.isArray(data) ? data : [];
+    renderHistory();
+  }catch(e){
+    if(!silent) showToast(e && e.message ? e.message : 'Could not load history');
+  }
+}
+
+function renderHistory(){
+  const rows = historyData.filter(r => historyFilter === 'all' || r.status === historyFilter);
+  const approved = historyData.filter(r => r.status === 'approved');
+  const rejected = historyData.filter(r => r.status === 'rejected');
+  const approvedTotal = approved.reduce((a, r) => a + (r.amount || 0), 0);
+  document.getElementById('hist-summary').textContent =
+    `Approved: ${approved.length} (${fmtNaira(approvedTotal)}) \u00B7 Rejected: ${rejected.length}`;
+
+  document.querySelectorAll('#history-filters button').forEach(b => {
+    b.className = (b.dataset.filter === historyFilter ? 'btn-amber' : 'btn-ghost') + ' btn-sm';
+  });
+
+  const list = document.getElementById('history-list');
+  if(rows.length === 0){
+    list.innerHTML = '<div class="empty">No transactions here yet.</div>';
+    return;
+  }
+  list.innerHTML = rows.map(r => `
+    <div class="req-item">
+      <div class="req-main">
+        <span><strong>${escapeHtml(r.playerName)}</strong> &middot; ${r.qty} ticket${r.qty===1?'':'s'} &middot; ${fmtNaira(r.amount)}</span>
+        <span class="req-meta">${r.reviewedAt ? 'Reviewed ' + fmtDateTime(r.reviewedAt) : ''} &middot; Requested ${fmtDateTime(r.createdAt)}</span>
+      </div>
+      <div class="req-actions"><span class="status-pill pill-${r.status}">${r.status}</span></div>
+    </div>`).join('');
+}
+
+document.getElementById('history-btn').onclick = () => {
+  historyOpen = true;
+  historyFilter = 'all';
+  document.getElementById('history-list').innerHTML = '<div class="empty">Loading…</div>';
+  document.getElementById('history-overlay').classList.add('show');
+  loadHistory(false);
+};
+document.getElementById('history-close-btn').onclick = () => {
+  historyOpen = false;
+  document.getElementById('history-overlay').classList.remove('show');
+};
+document.getElementById('history-filters').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-filter]');
+  if(!b) return;
+  historyFilter = b.dataset.filter;
+  renderHistory();
+});
+
+// ---------------------------------------------------------------------
 //  Admin login (the password is checked on the server)
 // ---------------------------------------------------------------------
 function openAdminModal(){
@@ -1519,7 +1691,9 @@ function closeAdminModal(){
 }
 document.getElementById('admin-btn').onclick = async () => {
   if(isAdmin){
-    adminPw = null;
+    try{ await rpc('admin_logout', { p_pw: adminToken }); }catch(e){ /* ignore */ }
+    adminToken = null;
+    saveAdminToken(null);
     await refresh(true);
     showToast('Logged out');
   } else {
@@ -1533,9 +1707,11 @@ document.getElementById('admin-login-btn').onclick = async () => {
   const btn = document.getElementById('admin-login-btn');
   btn.disabled = true;
   try{
-    const ok = await rpc('admin_login', { p_pw: pw });
-    if(ok === true){
-      adminPw = pw;
+    const token = await rpc('admin_login', { p_pw: pw });
+    if(token){
+      adminToken = token;
+      saveAdminToken(token);
+      lastTouch = Date.now();
       closeAdminModal();
       await refresh(true);
       showToast('Admin logged in');
@@ -1553,17 +1729,17 @@ document.getElementById('admin-password').addEventListener('keydown', (e) => {
 });
 
 // ---------------------------------------------------------------------
-//  Purchase list + approval
+//  Pending purchase list + approval
 // ---------------------------------------------------------------------
 function renderPurchases(){
   const list = document.getElementById('purchase-list');
-  const pendingCount = state.purchases.filter(r => r.status === 'pending').length;
-  document.getElementById('pending-count').textContent = pendingCount + ' pending';
+  const pending = state.purchases.filter(r => r.status === 'pending');
+  document.getElementById('pending-count').textContent = pending.length + ' pending';
   document.getElementById('admin-btn').textContent = isAdmin ? 'Log out (admin)' : 'Admin login';
 
-  const items = [...state.purchases].sort((a,b) => b.createdAt - a.createdAt);
+  const items = [...pending].sort((a,b) => b.createdAt - a.createdAt);
   if(items.length === 0){
-    list.innerHTML = '<div class="empty">No ticket purchases yet.</div>';
+    list.innerHTML = '<div class="empty">No pending ticket purchases.</div>';
     return;
   }
   list.innerHTML = items.map(r => {
@@ -1572,7 +1748,7 @@ function renderPurchases(){
     const viewBtn = (isAdmin && r.hasProof)
       ? `<button class="btn-ghost btn-sm" data-action="view" data-id="${r.id}">View proof</button>`
       : '';
-    const actions = (isAdmin && r.status === 'pending')
+    const actions = isAdmin
       ? `<button class="btn-amber btn-sm" data-action="approve" data-id="${r.id}">Approve</button>
          <button class="btn-danger btn-sm" data-action="reject" data-id="${r.id}">Reject</button>`
       : '';
@@ -1595,7 +1771,7 @@ document.getElementById('purchase-list').addEventListener('click', async (e) => 
 
   if(action === 'view'){
     try{
-      const proof = await rpc('admin_get_proof', { p_pw: adminPw, p_id: id });
+      const proof = await rpc('admin_get_proof', { p_pw: adminToken, p_id: id });
       if(!proof){ showToast('No proof image on file'); return; }
       document.getElementById('proof-img').src = proof;
       document.getElementById('proof-overlay').classList.add('show');
@@ -1609,7 +1785,7 @@ document.getElementById('purchase-list').addEventListener('click', async (e) => 
   if(!r || r.status !== 'pending') return;
 
   try{
-    const result = await rpc('admin_review_purchase', { p_pw: adminPw, p_id: id, p_approve: action === 'approve' });
+    const result = await rpc('admin_review_purchase', { p_pw: adminToken, p_id: id, p_approve: action === 'approve' });
     await refresh(true);
     if(result === 'approved'){
       const p = state.players.find(x => x.id === r.playerId);
